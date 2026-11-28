@@ -9,7 +9,8 @@ Trains COMPAS once without tuning (a few seconds), saving the model in a tempora
   3. the saved model predicts exactly what the in-memory model predicted;
   4. an input file without a column the model needs stops with a clear message (exit code 1);
   5. a model saved with another scikit-learn version is refused unless --allow-version-mismatch;
-  6. a missing model file stops with a clear message.
+  6. a missing model file stops with a clear message;
+  7. multiple imputation gives one person the same probability, alone or in a batch, every call.
 
 Run from the project root:
     python tests/test_predict.py          (or: python -m pytest tests)
@@ -135,6 +136,26 @@ def test_missing_model_stops_with_a_clear_message():
     assert code == 1 and "No saved model" in stderr and "python main.py" in stderr, stderr
 
 
+def test_multiple_imputation_predicts_the_same_person_the_same_way():
+    # sample_posterior=True would draw new values at every predict, so one person's probability would
+    # depend on earlier calls and on the other rows: MultipleImputation predicts with the best guess.
+    from src.config import load_config
+    from src.data import load_data
+    from src.model import build_pipeline
+    from src.preprocessing import clean_dataset, split_features_target
+    config = load_config("config.yaml")
+    prep = {**config["preprocessing"],
+            "imputation": {**config["preprocessing"]["imputation"], "numeric_strategy": "iterative", "n_imputations": 2}}
+    df = clean_dataset(load_data(config["data"]["path"]), config["diagnostics"]).head(1500)
+    X, y, _ = split_features_target(df, config["data"], prep["mnar_indicator_sources"])
+    model = build_pipeline(prep, {"type": "logistic_regression", "params": {"max_iter": 500}}).fit(X, y)
+    with_gaps = X[X["priors_count"].isna()].head(5)
+    first = model.predict_proba(with_gaps)[:, 1]
+    again = model.predict_proba(with_gaps)[:, 1]
+    alone = [model.predict_proba(with_gaps.iloc[[i]])[0, 1] for i in range(len(with_gaps))]
+    assert len(with_gaps) == 5 and (first == again).all() and (abs(first - alone) < 1e-12).all(), (first, again, alone)
+
+
 TESTS = [
     test_model_and_information_file_are_saved,
     test_rows_out_equal_rows_in,
@@ -142,6 +163,7 @@ TESTS = [
     test_missing_column_stops_with_a_clear_message,
     test_other_library_version_is_refused_unless_allowed,
     test_missing_model_stops_with_a_clear_message,
+    test_multiple_imputation_predicts_the_same_person_the_same_way,
 ]
 
 if __name__ == "__main__":

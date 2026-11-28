@@ -119,6 +119,13 @@ class MultipleImputation(ClassifierMixin, BaseEstimator):
     as its numeric imputer: every gap is drawn at random around the regression's guess, so each
     copy trains on a different completed dataset. The prediction averages their probabilities.
 
+    The random draws are for TRAINING only. Once a copy is fitted, its imputer fills the gaps of the
+    rows it predicts with its best guess (`sample_posterior` switched off): scikit-learn would
+    otherwise draw again at every `transform`, from a generator that moves on with every call, so
+    the same person would get a different probability depending on how often the model had been
+    used and on the other rows in the file. The copies still differ (each imputer was fitted on its
+    own draws), and their probabilities are averaged.
+
     It behaves like any classifier (cross-validation, scorers, `predict_proba`, saving), at
     `n_imputations` times the cost of one pipeline. Hyperparameters of the inner pipeline are
     addressed with a `pipeline__` prefix (`pipeline__model__max_depth`).
@@ -137,7 +144,11 @@ class MultipleImputation(ClassifierMixin, BaseEstimator):
             copy = clone(self.pipeline).set_params(
                 prep__numeric__impute=IterativeImputer(sample_posterior=True, max_iter=self.max_iter,
                                                        random_state=seed))
-            self.pipelines_.append(copy.fit(X, y))
+            copy.fit(X, y)                                   # trained on its own random draws
+            # predicts with the best guess: set on the FITTED imputer (the ColumnTransformer
+            # predicts with its fitted copies, `transformers_`, which set_params doesn't reach)
+            copy["prep"].named_transformers_["numeric"]["impute"].sample_posterior = False
+            self.pipelines_.append(copy)
         self.classes_ = self.pipelines_[0].classes_
         return self
 
