@@ -3,6 +3,8 @@ import os
 
 import pandas as pd
 
+from src.preprocessing import imputer_label
+
 
 def save_scores(path: str, row: dict) -> pd.DataFrame:
     """Appends one run to the CSV at `path` (created if needed) and returns all runs."""
@@ -68,7 +70,8 @@ def save_run(results_dir: str, run: str, config: dict, report_text: str, config_
         f"Model: {model_type}  "
         f"params={config['model'].get('params')}\n"
         f"Preprocessing: encoder={config['preprocessing']['encoder']}  "
-        f"scaler={config['preprocessing']['scaler']}\n"
+        f"scaler={config['preprocessing']['scaler']}  "
+        f"numeric imputer={imputer_label(config['preprocessing'])}\n"
         f"CV: {cv['n_splits']} stratified folds  "
         f"shuffle={cv.get('shuffle', True)}  "
         f"random_state={cv.get('random_state')}\n"

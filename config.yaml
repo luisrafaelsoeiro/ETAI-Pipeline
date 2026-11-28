@@ -59,10 +59,18 @@ preprocessing:
   numeric_features: ["age", "juv_fel_count", "juv_misd_count", "juv_other_count", "priors_count"]
   categorical_features: ["sex", "age_cat", "c_charge_degree"]
   mnar_indicator_sources: ["priors_count", "c_charge_degree"]   # get a <col>_was_missing flag
-  random_state: 42                                  # target encoder's internal folds
+  random_state: 42                                  # target encoder's folds and the model-based imputers
+  # Week 10: numeric columns are scaled first, then imputed (scalers ignore gaps when they learn
+  # the scale; KNN needs every column on one scale).
   imputation:
-    numeric_strategy: "median"
-    categorical_strategy: "most_frequent"
+    numeric_strategy: "median"                      # median | mean | knn | iterative | random_forest (| most_frequent | constant)
+    categorical_strategy: "most_frequent"           # most_frequent | constant
+    n_neighbors: 5                                  # knn
+    max_iter: 10                                    # iterative, random_forest
+    n_estimators: 50                                # random_forest (trees per column)
+    # Challenges (week 10, part B), both off:
+    see_categories: false                           # B2: knn / iterative / random_forest also see the categorical columns (one-hot)
+    n_imputations: 1                                # B1: > 1 = multiple imputation (needs iterative): that many pipelines, each on its own random MICE draw, probabilities averaged
 
 
 # Learned step between preprocessing and the model: keeps the features that at least
@@ -262,4 +270,5 @@ tuning:
 
 output:
   results_dir: "results"
-  scoreboard: "results/runs.csv"
+  scoreboard: "results/runs.csv"                    # one row per run; delete it when the data, cleaning or folds change
+  model_path: "models/model.joblib"                 # week 10: the final fitted pipeline, used by predict.py (overwritten each run; not in git)

@@ -14,7 +14,7 @@ Covered:
   2. a THREE-class target, with XGBoost (needs 0..k-1 labels), tuning + nested CV + feature
      selection, multiclass metrics, the locked-test evaluation and per-class probabilities;
   3. numeric features only, no sensitive attribute, a tab-separated file, a 0/1 target;
-  4. configs that must be rejected before anything is fitted (wrong names, overlaps, binary-only
+  4. configs that must be rejected before anything is fitted (wrong names, overlaps, imputer options, binary-only
      metrics on three classes, a continuous target, text in a numeric feature, ...);
   5. the project's own configs (COMPAS, Adult) pass every check.
 """
@@ -215,6 +215,14 @@ def test_configs_that_must_be_rejected_before_fitting():
         _expect_config_error(bad, tmp, "`model__CC` doesn't exist in the pipeline", "model__C")
         bad = config(tuning__enabled=True, tuning__search_spaces={})
         _expect_config_error(bad, tmp, "no search space for `logistic_regression`")
+        # week 10: imputation options
+        bad = config(preprocessing__imputation={"numeric_strategy": "mice"})
+        _expect_config_error(bad, tmp, "unknown `imputation.numeric_strategy` 'mice'", "iterative")
+        bad = config(preprocessing__imputation={"numeric_strategy": "median", "see_categories": True,
+                                                "n_neighbors": 0})
+        _expect_config_error(bad, tmp, "only changes the model-based imputers", "`imputation.n_neighbors` must be")
+        bad = config(preprocessing__imputation={"numeric_strategy": "knn", "n_imputations": 3})
+        _expect_config_error(bad, tmp, "`imputation.numeric_strategy: iterative`")
 
         # the config against the data
         bad = config(preprocessing__numeric_features=["x2", "x1_text"])

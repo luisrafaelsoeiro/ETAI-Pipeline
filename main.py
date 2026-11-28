@@ -12,7 +12,8 @@ Workflow:
     -> no-model floor and default stratified cross-validation (every metric)
     -> optional Optuna tuning (on the selection metric) and nested cross-validation
     -> out-of-fold reports (confusion matrix, classification report, fairness)
-    -> refit the selected pipeline on all development data
+    -> refit the selected pipeline on all development data and save it (output.model_path, week 10:
+       `python predict.py <new data>.csv` uses it to predict without training)
     -> predict the new, unlabelled rows (only when the config has a `predict` section)
     -> add the run to the scoreboard -> save results
     -> (only when test_set.evaluate is true) evaluate once on the locked test set
@@ -32,11 +33,12 @@ from src.preprocessing import (
     drop_duplicate_rows,
     drop_missing_target,
     encode_target,
+    imputer_label,
     split_features_target,
     split_dev_test,
 )
-from src.predict import predict_new_data, save_predictions
-from src.model import build_pipeline
+from src.predict import predict_new_data, save_model, save_predictions
+from src.model import build_pipeline, fitted_pipeline
 from src.evaluate import (
     build_scorers,
     cross_validate_pipeline,
@@ -155,6 +157,7 @@ def run(config_path: str = "config.yaml") -> dict:
     selection_label = (f"VoteSelector(min_votes={selection_config.get('min_votes', 2)})"
                        if selection_enabled else "off")
     print(f"Feature selection: {selection_label}")
+    print(f"Numeric imputer: {imputer_label(config['preprocessing'])}")
 
     # Fitted prep/select steps are cached in a fresh folder for this run (deleted at the end),
     # so tuning the model doesn't refit them in every trial.
@@ -180,8 +183,11 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     pipeline = build_pipeline(config["preprocessing"], config["model"], selection_config, memory=cache_dir)
 
 
-    # The floor: a dummy classifier on the same folds (what "no model" scores).
-    floor_pipeline = build_pipeline(config["preprocessing"], {"type": "dummy"})
+    # The floor: a dummy classifier on the same folds (what "no model" scores). One imputation is
+    # enough for a model that ignores the features.
+    single_imputation = {**config["preprocessing"],
+                         "imputation": {**(config["preprocessing"].get("imputation") or {}), "n_imputations": 1}}
+    floor_pipeline = build_pipeline(single_imputation, {"type": "dummy"})
     floor_scores, _ = cross_validate_pipeline(
         floor_pipeline, X_dev, y_dev, cv,
         {selection_metric: scorers[selection_metric]}, selection_metric, n_jobs,
@@ -198,6 +204,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
 
     report += (
         f"Feature selection: {selection_label}\n"
+        f"Numeric imputer: {imputer_label(config['preprocessing'])}\n"
         f"Hyperparameters from {config_path}: {config['model'].get('params')}\n\n"
         + cv_report(fold_scores, metrics, selection_metric, "Cross-validation (default hyperparameters)")
         + f"\n\nNo-model floor (dummy, same folds): {selection_metric} = {floor:.3f}"
@@ -260,7 +267,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
         print("  Chosen hyperparameters:")
         for name, value in study.best_params.items():
             shown = f"{value:.4g}" if isinstance(value, float) else value
-            print(f"    {name.replace('model__', ''):<30s} {shown}")
+            print(f"    {name.replace('pipeline__', '').replace('model__', ''):<30s} {shown}")
 
         # 5c. Best Optuna trial vs the honest nested-CV estimate.
         report += "\n\n" + tuning_report(study, final_scores, selection_metric)
@@ -284,14 +291,16 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
 
     final_model = final_pipeline.fit(X_dev, y_dev)
 
-    # The features the final model keeps (the select step's output names).
+    # The features the final model keeps (the select step's output names). With multiple
+    # imputation, the copies share every step but the imputer: the first one is shown.
     kept_line = ""
-    if "select" in final_model.named_steps:
+    fitted = fitted_pipeline(final_model)
+    if "select" in fitted.named_steps:
         try:
-            kept = final_model[:-1].get_feature_names_out()
+            kept = fitted[:-1].get_feature_names_out()
             kept_line = f"Features kept ({len(kept)}): {', '.join(kept)}"
         except (AttributeError, ValueError):       # a step without feature names
-            kept_line = f"Features kept: {int(final_model.named_steps['select'].support_.sum())} (names unavailable)"
+            kept_line = f"Features kept: {int(fitted.named_steps['select'].support_.sum())} (names unavailable)"
 
     refit = (f"Final model: {model_type} {'(tuned)' if tuning_enabled else '(default)'} "
              f"refit on all {len(X_dev)} development rows.")
@@ -299,6 +308,12 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     
     if kept_line:
         report += kept_line + "\n"
+
+    # Week 10: the final fitted pipeline is kept, for `python predict.py <file>` (no training).
+    # Next to it, a .json file with the library versions, classes, needed columns and this config.
+    model_path = save_model(final_model, config["output"]["model_path"], config, config_path, classes, run_id)
+    saved_line = f"Model saved: {model_path} (predict new data: python predict.py <file.csv> [output.csv])"
+    report += saved_line + "\n"
 
     # ---------------------------------------------------------
     # 7b. PREDICT NEW, UNLABELLED ROWS (only with a `predict` section)
@@ -334,6 +349,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
         "encoder": config["preprocessing"]["encoder"],
         "scaler": config["preprocessing"]["scaler"],
         "feature_selection": selection_label,
+        "imputer": imputer_label(config["preprocessing"]),
         "params": str(config["model"].get("params")),
         "tuned_params": str(study.best_params) if tuning_enabled else "",
         "metric": selection_metric,
@@ -349,7 +365,9 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     same = runs[(runs["data"] == row["data"]) & same_target & (runs["metric"] == selection_metric)]
     board = (
         same.sort_values("mean", ascending=False)
-        [["run", "model", "tuned", "encoder", "scaler", "feature_selection", "mean", "std", "untuned", "floor"]]        .rename(columns={"mean": selection_metric})
+        .reindex(columns=["run", "model", "tuned", "encoder", "scaler", "imputer", "feature_selection",
+                          "mean", "std", "untuned", "floor"])
+        .rename(columns={"mean": selection_metric})
         .to_string(index=False, float_format=lambda v: f"{v:.3f}")
     )
     print(f"\nScoreboard (runs on the same data and metric; best first)\n{board}")
@@ -372,12 +390,12 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     # ---------------------------------------------------------
 
     path = save_run(config.get("output", {}).get("results_dir", "results"), run_id, config, report, config_path)
-    print(f"\n{refit}\nFull report (per-fold tables, tuning, confusion matrix, fairness): {path}")
+    print(f"\n{refit}\n{saved_line}\nFull report (per-fold tables, tuning, confusion matrix, fairness): {path}")
 
     if kept_line:
         print(f"\n{kept_line}")
     return {"run": run_id, "report": path, "scores": final_scores, "untuned": untuned, "floor": floor,
-            "classes": classes, "predictions": saved, "kept": kept_line}
+            "classes": classes, "predictions": saved, "kept": kept_line, "model": model_path}
 
 
 def main():

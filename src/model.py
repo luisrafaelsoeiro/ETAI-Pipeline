@@ -1,8 +1,11 @@
-"""Model construction: the model alone (`build_model`), the feature selector (`VoteSelector`)
-and preprocessing + selection + model (`build_pipeline`)."""
+"""Model construction: the model alone (`build_model`), the feature selector (`VoteSelector`),
+preprocessing + selection + model (`build_pipeline`) and, optionally, several of those pipelines
+on several completed datasets (`MultipleImputation`, week 10)."""
 import numpy as np
-from sklearn.base import BaseEstimator
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.dummy import DummyClassifier
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
+from sklearn.impute import IterativeImputer
 from sklearn.ensemble import (
     AdaBoostClassifier, BaggingClassifier, GradientBoostingClassifier,
     HistGradientBoostingClassifier, RandomForestClassifier,
@@ -109,6 +112,58 @@ class VoteSelector(SelectorMixin, BaseEstimator):
 
 
 
+class MultipleImputation(ClassifierMixin, BaseEstimator):
+    """
+    Week 10, challenge B1: MICE as the theory describes it. Fits `n_imputations` copies of
+    `pipeline`, each with `IterativeImputer(sample_posterior=True, random_state=random_state + i)`
+    as its numeric imputer: every gap is drawn at random around the regression's guess, so each
+    copy trains on a different completed dataset. The prediction averages their probabilities.
+
+    It behaves like any classifier (cross-validation, scorers, `predict_proba`, saving), at
+    `n_imputations` times the cost of one pipeline. Hyperparameters of the inner pipeline are
+    addressed with a `pipeline__` prefix (`pipeline__model__max_depth`).
+    """
+
+    def __init__(self, pipeline=None, n_imputations: int = 5, max_iter: int = 10, random_state=None):
+        self.pipeline = pipeline
+        self.n_imputations = n_imputations
+        self.max_iter = max_iter
+        self.random_state = random_state
+
+    def fit(self, X, y):
+        self.pipelines_ = []
+        for i in range(self.n_imputations):
+            seed = None if self.random_state is None else self.random_state + i
+            copy = clone(self.pipeline).set_params(
+                prep__numeric__impute=IterativeImputer(sample_posterior=True, max_iter=self.max_iter,
+                                                       random_state=seed))
+            self.pipelines_.append(copy.fit(X, y))
+        self.classes_ = self.pipelines_[0].classes_
+        return self
+
+    def predict_proba(self, X):
+        return np.mean([pipeline.predict_proba(X) for pipeline in self.pipelines_], axis=0)
+
+    def predict(self, X):
+        return self.classes_[np.argmax(self.predict_proba(X), axis=1)]
+
+
+def fitted_pipeline(model):
+    """The (first) fitted Pipeline inside `model`: the model itself, or the first of the
+    `MultipleImputation` copies (they share every step but the imputer's random draws)."""
+    return model.pipelines_[0] if isinstance(model, MultipleImputation) else model
+
+
+def without_cache(model):
+    """Removes the cache folder from a fitted model before it is saved (the folder is deleted at
+    the end of the run, and a saved model doesn't need it)."""
+    for pipeline in (model.pipelines_ if isinstance(model, MultipleImputation) else [model]):
+        pipeline.set_params(memory=None)
+    if isinstance(model, MultipleImputation):
+        model.pipeline.set_params(memory=None)
+    return model
+
+
 def build_pipeline(preprocessing_config: dict, model_config: dict, selection_config: dict = None,
                    memory=None) -> Pipeline:
     """
@@ -118,10 +173,20 @@ def build_pipeline(preprocessing_config: dict, model_config: dict, selection_con
     (`model__max_depth`, `select__min_votes`). `memory` (a folder) caches the fitted
     preprocessing and selection steps: a fit on the same rows with the same settings is
     reused instead of repeated, so tuning the model doesn't refit them in every trial.
+
+    Week 10: with `imputation.n_imputations` > 1 the Pipeline is wrapped in `MultipleImputation`
+    (that many copies, each on its own completed dataset; parameters get a `pipeline__` prefix).
     """
     steps = [("prep", build_preprocessor(preprocessing_config))]
     if selection_config and selection_config.get("enabled", False):
         steps.append(("select", VoteSelector(min_votes=selection_config.get("min_votes", 2),
                                              random_state=selection_config.get("random_state"))))
     steps.append(("model", build_model(model_config)))
-    return Pipeline(steps, memory=memory)
+    pipeline = Pipeline(steps, memory=memory)
+
+    imputation = preprocessing_config.get("imputation") or {}
+    if (imputation.get("n_imputations") or 1) > 1:
+        return MultipleImputation(pipeline, n_imputations=imputation["n_imputations"],
+                                  max_iter=imputation.get("max_iter", 10),
+                                  random_state=preprocessing_config.get("random_state"))
+    return pipeline

@@ -19,9 +19,12 @@ Two things every function here respects, on purpose:
 """
 import numpy as np
 import pandas as pd
+from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
 from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer, KNNImputer
+from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
 from sklearn.preprocessing import (
     OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, MinMaxScaler, RobustScaler,
@@ -240,53 +243,109 @@ _ENCODERS = {
 }
 
 
+# Numeric imputers (week 10). "iterative" is MICE with one completed dataset; "random_forest" is the
+# missForest idea (each column predicted from the others by a random forest). Both learn only
+# from the feature columns, never from the target, so they also run on data to predict.
+# Each entry gets the `imputation` section of the config and a seed.
+_NUMERIC_IMPUTERS = {
+    "median": lambda cfg, seed: SimpleImputer(strategy="median"),
+    "mean": lambda cfg, seed: SimpleImputer(strategy="mean"),
+    "most_frequent": lambda cfg, seed: SimpleImputer(strategy="most_frequent"),
+    "constant": lambda cfg, seed: SimpleImputer(strategy="constant", fill_value=cfg.get("numeric_fill_value", 0)),
+    "knn": lambda cfg, seed: KNNImputer(n_neighbors=cfg.get("n_neighbors", 5)),
+    "iterative": lambda cfg, seed: IterativeImputer(max_iter=cfg.get("max_iter", 10), random_state=seed),
+    "random_forest": lambda cfg, seed: IterativeImputer(
+        estimator=RandomForestRegressor(n_estimators=cfg.get("n_estimators", 50), min_samples_leaf=5,
+                                        random_state=seed, n_jobs=-1),
+        max_iter=cfg.get("max_iter", 10), random_state=seed),
+}
+# Imputers that use the other columns of a row; only these gain anything from `see_categories`.
+MODEL_BASED_IMPUTERS = {"knn", "iterative", "random_forest"}
+
+
+class KeepColumns(TransformerMixin, BaseEstimator):
+    """
+    Keeps the first `len(names)` columns and names them `names` (week 10, challenge B2). Used after an
+    imputer that saw extra context columns (the one-hot categories) to return only the numeric
+    columns it filled, under their own names.
+    """
+
+    def __init__(self, names=()):
+        self.names = names
+
+    def fit(self, X, y=None):
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def transform(self, X):
+        return np.asarray(X)[:, :len(self.names)]
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(list(self.names), dtype=object)
+
+
+def imputer_label(preprocessing_config: dict) -> str:
+    """How the numeric gaps are filled, in a few words, for the console, the report and the
+    scoreboard: e.g. "median", "knn(k=5)+categories", "iterative x5 (multiple imputation)"."""
+    imputation = preprocessing_config.get("imputation") or {}
+    strategy = imputation.get("numeric_strategy", "median")
+    label = f"knn(k={imputation.get('n_neighbors', 5)})" if strategy == "knn" else strategy
+    if imputation.get("see_categories") and strategy in MODEL_BASED_IMPUTERS:
+        label += "+categories"
+    if (imputation.get("n_imputations") or 1) > 1:
+        label += f" x{imputation['n_imputations']} (multiple imputation)"
+    return label
+
+
 def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
     """
-    Factory: builds a leak-safe ColumnTransformer for the chosen encoder/scaler pair --
-    read from config.yaml's `preprocessing` section.
+    Builds the unfitted ColumnTransformer described by `preprocessing_config`: scaling and
+    imputation for numeric columns (scaled first, so distance-based imputers compare columns
+    on one scale; scalers ignore NaN when fitting), imputation and encoding for categorical
+    ones, and the missingness flags passed through. Every encoder tolerates unseen categories.
 
-    Numeric imputation supports:
-      - "median" / "mean": impute before scaling
-      - "knn": scale before KNN imputation so distance calculations are not
-        dominated by high-magnitude features.
+    The numeric imputer comes from `imputation.numeric_strategy` (`_NUMERIC_IMPUTERS`). With
+    `imputation.see_categories: true` (week 10, challenge B2) a model-based imputer (knn,
+    iterative, random_forest) also sees the categorical columns, one-hot encoded with their own
+    gaps filled by the most frequent value, so e.g. `age_cat` can inform a missing `age`; only the
+    filled numeric columns come out of that branch. The categorical branch is unchanged.
 
-    Nothing is fit here: fitting happens later, on the training part of each
-    CV fold only, because this object is placed inside the model's sklearn
-    Pipeline.
+    Nothing is fit here: fitting happens later, on the training part of each CV fold only,
+    because this object is placed inside the model's sklearn Pipeline.
     """
-    encoder_name = preprocessing_config["encoder"]
-    scaler_name = preprocessing_config["scaler"]
-    numeric_features = preprocessing_config["numeric_features"]
-    categorical_features = preprocessing_config["categorical_features"]
-    mnar_indicator_sources = preprocessing_config.get("mnar_indicator_sources") or []
     imputation = preprocessing_config.get("imputation") or {}
-
-    scaler_factory = _SCALERS[scaler_name]
+    numeric_features = list(preprocessing_config["numeric_features"])
+    categorical_features = list(preprocessing_config["categorical_features"])
+    scaler_factory = _SCALERS[preprocessing_config["scaler"]]
     scaler = scaler_factory() if callable(scaler_factory) else scaler_factory
-    encoder = _ENCODERS[encoder_name](
-        preprocessing_config.get("random_state")
-    )
-
+    encoder = _ENCODERS[preprocessing_config["encoder"]](preprocessing_config.get("random_state"))
     numeric_strategy = imputation.get("numeric_strategy", "median")
+    if numeric_strategy not in _NUMERIC_IMPUTERS:
+        raise ValueError(f"Unknown numeric_strategy: {numeric_strategy}. Options: {list(_NUMERIC_IMPUTERS)}")
+    imputer = _NUMERIC_IMPUTERS[numeric_strategy](imputation, preprocessing_config.get("random_state"))
 
-    if numeric_strategy == "knn":
-        numeric_pipeline = Pipeline([
-            ("scale", scaler),
-            (
-                "impute",
-                KNNImputer(
-                    n_neighbors=imputation.get("n_neighbors", 5)
-                ),
-            ),
+    see_categories = (imputation.get("see_categories", False) and numeric_strategy in MODEL_BASED_IMPUTERS
+                      and bool(categorical_features))
+    if see_categories:
+        context = ColumnTransformer([
+            ("numeric", scaler, numeric_features),
+            ("categories", Pipeline([
+                ("fill", SimpleImputer(strategy="most_frequent")),
+                ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
+            ]), categorical_features),
         ])
+        numeric_pipeline = Pipeline([
+            ("scale", context),                                   # scaled numbers + one-hot categories
+            ("impute", imputer),                                  # fills the numbers using both
+            ("keep", KeepColumns(numeric_features)),              # only the numbers go on
+        ])
+        numeric_columns = numeric_features + categorical_features
     else:
         numeric_pipeline = Pipeline([
-            (
-                "impute",
-                SimpleImputer(strategy=numeric_strategy),
-            ),
             ("scale", scaler),
+            ("impute", imputer),
         ])
+        numeric_columns = numeric_features
 
     categorical_strategy = imputation.get("categorical_strategy", "most_frequent")
     categorical_pipeline = Pipeline([
@@ -300,17 +359,14 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
         ),
         ("encode", encoder),
     ])
-
-    indicator_cols = [
-        f"{c}_was_missing"
-        for c in mnar_indicator_sources
-    ]
+    indicator_cols = [f"{c}_was_missing" for c in preprocessing_config.get("mnar_indicator_sources") or []]
 
     return ColumnTransformer([
-        ("numeric", numeric_pipeline, numeric_features),
+        ("numeric", numeric_pipeline, numeric_columns),
         ("categorical", categorical_pipeline, categorical_features),
         ("indicators", "passthrough", indicator_cols),
     ])
+
 
 def split_dev_test(X, y, extras, test_size: float, random_state: int):
     """

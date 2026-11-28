@@ -31,7 +31,7 @@ _DEFAULTS = {
     "preprocessing": {"mnar_indicator_sources": [], "imputation": {}, "random_state": None},
     "feature_selection": {"enabled": False},
     "tuning": {"enabled": False},
-    "output": {"results_dir": "results", "scoreboard": "results/runs.csv"},
+    "output": {"results_dir": "results", "scoreboard": "results/runs.csv", "model_path": "models/model.joblib"},
 }
 _REQUIRED = {
     "data": ["path", "target"],
@@ -40,7 +40,6 @@ _REQUIRED = {
     "preprocessing": ["encoder", "scaler", "numeric_features", "categorical_features"],
     "model": ["type"],
 }
-_NUMERIC_IMPUTERS = {"median", "mean", "most_frequent", "constant", "knn"}
 _CATEGORICAL_IMPUTERS = {"most_frequent", "constant"}
 # scikit-learn metrics that only exist for a yes/no target (their multiclass versions take a
 # suffix: f1_macro, precision_weighted, roc_auc_ovr, ...)
@@ -84,14 +83,23 @@ def _is_list_of_str(value) -> bool:
     return isinstance(value, list) and all(isinstance(v, str) for v in value)
 
 
+def multiple_imputation(config: dict) -> bool:
+    """True when the pipeline is wrapped in `MultipleImputation` (week 10, challenge B1)."""
+    imputation = (config.get("preprocessing") or {}).get("imputation") or {}
+    return (imputation.get("n_imputations") or 1) > 1
+
+
 def search_space_for(config: dict) -> dict:
-    """The tuning search space of the configured model (plus the selection's, when it is on)."""
+    """The tuning search space of the configured model (plus the selection's, when it is on).
+    With multiple imputation the names get the wrapper's `pipeline__` prefix."""
     tuning = config.get("tuning") or {}
     spaces = tuning.get("search_spaces") or {}
     space = dict(spaces.get(config["model"]["type"]) or tuning.get("search_space") or {})
     selection = config.get("feature_selection") or {}
     if selection.get("enabled"):
         space.update(selection.get("search_space") or {})
+    if multiple_imputation(config):
+        space = {f"pipeline__{name}": spec for name, spec in space.items()}
     return space
 
 
@@ -101,7 +109,7 @@ def validate_config(config: dict, source: str = "config") -> None:
     # imported here: these modules import nothing from this one, but keep startup light
     from src.evaluate import build_scorers
     from src.model import _MODELS, build_model, build_pipeline
-    from src.preprocessing import _ENCODERS, _SCALERS
+    from src.preprocessing import _ENCODERS, _NUMERIC_IMPUTERS, _SCALERS, MODEL_BASED_IMPUTERS
 
     problems = []
     for section, keys in _REQUIRED.items():
@@ -174,9 +182,22 @@ def validate_config(config: dict, source: str = "config") -> None:
             if column in not_features:
                 problems.append(f"`{column}` is listed as a feature but is {not_features[column]}")
     imputation = prep.get("imputation") or {}
-    if imputation.get("numeric_strategy", "median") not in _NUMERIC_IMPUTERS:
-        problems.append(f"unknown `imputation.numeric_strategy` '{imputation['numeric_strategy']}'. "
-                        f"Options: {sorted(_NUMERIC_IMPUTERS)}")
+    numeric_strategy = imputation.get("numeric_strategy", "median")
+    if numeric_strategy not in _NUMERIC_IMPUTERS:
+        problems.append(f"unknown `imputation.numeric_strategy` '{numeric_strategy}'. "
+                        f"Options: {list(_NUMERIC_IMPUTERS)}")
+    for key, minimum in (("n_neighbors", 1), ("max_iter", 1), ("n_estimators", 1), ("n_imputations", 1)):
+        value = imputation.get(key)
+        if value is not None and not (isinstance(value, int) and not isinstance(value, bool) and value >= minimum):
+            problems.append(f"`imputation.{key}` must be an integer >= {minimum}, got {value!r}")
+    if not isinstance(imputation.get("see_categories", False), bool):
+        problems.append("`imputation.see_categories` must be true or false")
+    elif imputation.get("see_categories") and numeric_strategy not in MODEL_BASED_IMPUTERS:
+        problems.append(f"`imputation.see_categories` only changes the model-based imputers "
+                        f"({sorted(MODEL_BASED_IMPUTERS)}), not '{numeric_strategy}': set it to false")
+    if multiple_imputation(config) and numeric_strategy != "iterative":
+        problems.append("`imputation.n_imputations` > 1 draws each gap from MICE: set "
+                        "`imputation.numeric_strategy: iterative` (or n_imputations: 1)")
     if imputation.get("categorical_strategy", "most_frequent") not in _CATEGORICAL_IMPUTERS:
         problems.append(f"unknown `imputation.categorical_strategy` '{imputation['categorical_strategy']}'. "
                         f"Options: {sorted(_CATEGORICAL_IMPUTERS)}")
@@ -251,8 +272,8 @@ def validate_config(config: dict, source: str = "config") -> None:
         elif not 0 < predict.get("threshold", 0.5) < 1:
             problems.append("`predict.threshold` must be between 0 and 1")
     output = config["output"]
-    if not (isinstance(output.get("results_dir"), str) and isinstance(output.get("scoreboard"), str)):
-        problems.append("`output.results_dir` and `output.scoreboard` must be paths")
+    if not all(isinstance(output.get(key), str) for key in ("results_dir", "scoreboard", "model_path")):
+        problems.append("`output.results_dir`, `output.scoreboard` and `output.model_path` must be paths")
 
     if problems:
         raise ConfigError(source, problems)

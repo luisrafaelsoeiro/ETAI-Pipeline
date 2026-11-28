@@ -123,3 +123,4 @@ predict:
 output:
   results_dir: "results/adult"
   scoreboard: "results/adult/runs.csv"
+  model_path: "models/adult/model.joblib"           # week 10: python predict.py data/adult_new.csv out.csv --config config_adult.yaml
