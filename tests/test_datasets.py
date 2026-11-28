@@ -14,7 +14,7 @@ Covered:
   2. a THREE-class target, with XGBoost (needs 0..k-1 labels), tuning + nested CV + feature
      selection, multiclass metrics, the locked-test evaluation and per-class probabilities;
   3. numeric features only, no sensitive attribute, a tab-separated file, a 0/1 target;
-  4. configs that must be rejected before anything is fitted (wrong names, overlaps, imputer options, binary-only
+  4. configs that must be rejected before anything is fitted (wrong names, overlaps, imputer and outlier options, binary-only
      metrics on three classes, a continuous target, text in a numeric feature, ...);
   5. the project's own configs (COMPAS, Adult) pass every check.
 """
@@ -223,6 +223,11 @@ def test_configs_that_must_be_rejected_before_fitting():
         _expect_config_error(bad, tmp, "only changes the model-based imputers", "`imputation.n_neighbors` must be")
         bad = config(preprocessing__imputation={"numeric_strategy": "knn", "n_imputations": 3})
         _expect_config_error(bad, tmp, "`imputation.numeric_strategy: iterative`")
+        # week 11: anomaly score and outlier options
+        bad = config(anomaly__method="isolation-forest", outliers__drop_share=0.7)
+        _expect_config_error(bad, tmp, "unknown `anomaly.method` 'isolation-forest'", "`outliers.drop_share` must be")
+        bad = config(preprocessing__clip_quantiles=[0.99, 0.01], preprocessing__log1p_columns=["color"])
+        _expect_config_error(bad, tmp, "`preprocessing.clip_quantiles` must be", "must be numeric features: ['color']")
 
         # the config against the data
         bad = config(preprocessing__numeric_features=["x2", "x1_text"])

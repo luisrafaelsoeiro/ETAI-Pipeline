@@ -10,7 +10,8 @@ Trains COMPAS once without tuning (a few seconds), saving the model in a tempora
   4. an input file without a column the model needs stops with a clear message (exit code 1);
   5. a model saved with another scikit-learn version is refused unless --allow-version-mismatch;
   6. a missing model file stops with a clear message;
-  7. multiple imputation gives one person the same probability, alone or in a batch, every call.
+  7. multiple imputation gives one person the same probability, alone or in a batch, every call;
+  8. week 11: with the anomaly score, the fit-only drop step and the caps, still 20 rows out.
 
 Run from the project root:
     python tests/test_predict.py          (or: python -m pytest tests)
@@ -156,6 +157,28 @@ def test_multiple_imputation_predicts_the_same_person_the_same_way():
     assert len(with_gaps) == 5 and (first == again).all() and (abs(first - alone) < 1e-12).all(), (first, again, alone)
 
 
+def test_anomaly_score_drop_and_caps_still_predict_every_row():
+    # week 11: the saved Pipeline holds the fitted detector (and the fit-only drop step), so predict.py
+    # needs no change: still one prediction per input row
+    tmp = Path(tempfile.mkdtemp(prefix="test_predict_w11_"))
+    config = yaml.safe_load(open("config.yaml", encoding="utf-8"))
+    config["tuning"]["enabled"] = False
+    config["anomaly"].update(method="lof", n_neighbors=20)
+    config["outliers"].update(drop_share=0.05, drop_method="isolation_forest")
+    config["preprocessing"].update(clip_quantiles=[0.01, 0.99], log1p_columns=["priors_count"])
+    config["output"] = {"results_dir": str(tmp / "results"), "scoreboard": str(tmp / "results" / "runs.csv"),
+                        "model_path": str(tmp / "model.joblib")}
+    config_path = tmp / "config_w11.yaml"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    with contextlib.redirect_stdout(io.StringIO()):
+        main.run(str(config_path))
+    runs = pd.read_csv(tmp / "results" / "runs.csv")
+    assert runs.loc[0, "anomaly"] == "lof(k=20); drop 5% (isolation_forest); clip 1%-99%; log1p 1 cols", runs.loc[0, "anomaly"]
+    code, _, stderr = _predict(NEW_PEOPLE, tmp / "predictions.csv", "--model", tmp / "model.joblib")
+    assert code == 0, stderr
+    assert len(pd.read_csv(tmp / "predictions.csv")) == 20
+
+
 TESTS = [
     test_model_and_information_file_are_saved,
     test_rows_out_equal_rows_in,
@@ -164,6 +187,7 @@ TESTS = [
     test_other_library_version_is_refused_unless_allowed,
     test_missing_model_stops_with_a_clear_message,
     test_multiple_imputation_predicts_the_same_person_the_same_way,
+    test_anomaly_score_drop_and_caps_still_predict_every_row,
 ]
 
 if __name__ == "__main__":
