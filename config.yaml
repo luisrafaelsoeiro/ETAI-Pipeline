@@ -71,6 +71,9 @@ preprocessing:
     # Challenges (week 10, part B), both off:
     see_categories: false                           # B2: knn / iterative / random_forest also see the categorical columns (one-hot)
     n_imputations: 1                                # B1: > 1 = multiple imputation (needs iterative): that many pipelines, each on its own random MICE draw, probabilities averaged
+  # Week 11 challenge, cap instead of score (both off): learned on each fold's training rows, before scaling.
+  clip_quantiles: null                              # e.g. [0.01, 0.99]: numeric values clipped to those training percentiles
+  log1p_columns: []                                 # e.g. ["juv_fel_count", "juv_misd_count", "juv_other_count", "priors_count"]: log(1 + x)
 
 
 # Learned step between preprocessing and the model: keeps the features that at least
@@ -81,6 +84,23 @@ feature_selection:
   random_state: 42
   search_space:                                     # tuned together with the model when tuning is on
     select__min_votes: {type: int, low: 1, high: 3}
+
+# Week 11: how unusual each person is, as one more feature (`anomaly_score`), from a detector
+# fitted on each fold's training rows (a step right after "prep", before feature selection).
+anomaly:
+  method: "none"                                    # none | isolation_forest | lof
+  n_neighbors: 20                                   # lof: larger than the largest group of identical rows (checked at the start)
+  random_state: 42                                  # isolation_forest
+  search_space:                                     # challenge "tune k": tuned with the model when method is lof and tuning is on
+    anomaly__n_neighbors: {type: int, low: 20, high: 100}
+
+# Week 11 challenge, drop anomalies from TRAINING only (off): removes the most anomalous share of each
+# fold's training rows while fitting; validation rows and new people are never dropped. Needs imbalanced-learn.
+outliers:
+  drop_share: 0.0                                   # 0 = off, e.g. 0.05 = the 5% most anomalous training rows
+  drop_method: "isolation_forest"                   # isolation_forest | lof: the detector that chooses them
+  n_neighbors: 20                                   # lof
+  random_state: 42                                  # isolation_forest
 
 model:
   type: "xgboost"  # dummy | logistic_regression | naive_bayes | decision_tree | random_forest | oblique_random_forest | adaboost | gradient_boosting | hist_gradient_boosting | xgboost

@@ -30,6 +30,8 @@ _DEFAULTS = {
                     "validity_rules": {}, "canonical_categories": {}, "redundant_columns": []},
     "preprocessing": {"mnar_indicator_sources": [], "imputation": {}, "random_state": None},
     "feature_selection": {"enabled": False},
+    "anomaly": {"method": "none", "n_neighbors": 20},
+    "outliers": {"drop_share": 0.0, "drop_method": "isolation_forest", "n_neighbors": 20},
     "tuning": {"enabled": False},
     "output": {"results_dir": "results", "scoreboard": "results/runs.csv", "model_path": "models/model.joblib"},
 }
@@ -98,6 +100,9 @@ def search_space_for(config: dict) -> dict:
     selection = config.get("feature_selection") or {}
     if selection.get("enabled"):
         space.update(selection.get("search_space") or {})
+    anomaly = config.get("anomaly") or {}
+    if anomaly.get("method") == "lof":                  # week 11: anomaly__n_neighbors, tuned with the model
+        space.update(anomaly.get("search_space") or {})
     if multiple_imputation(config):
         space = {f"pipeline__{name}": spec for name, spec in space.items()}
     return space
@@ -109,7 +114,7 @@ def validate_config(config: dict, source: str = "config") -> None:
     # imported here: these modules import nothing from this one, but keep startup light
     from src.evaluate import build_scorers
     from src.model import _MODELS, build_model, build_pipeline
-    from src.preprocessing import _ENCODERS, _NUMERIC_IMPUTERS, _SCALERS, MODEL_BASED_IMPUTERS
+    from src.preprocessing import _ENCODERS, _NUMERIC_IMPUTERS, _SCALERS, ANOMALY_METHODS, MODEL_BASED_IMPUTERS
 
     problems = []
     for section, keys in _REQUIRED.items():
@@ -198,6 +203,37 @@ def validate_config(config: dict, source: str = "config") -> None:
     if multiple_imputation(config) and numeric_strategy != "iterative":
         problems.append("`imputation.n_imputations` > 1 draws each gap from MICE: set "
                         "`imputation.numeric_strategy: iterative` (or n_imputations: 1)")
+    # week 11 challenge: cap instead of score
+    clip = prep.get("clip_quantiles")
+    if clip is not None and not (isinstance(clip, list) and len(clip) == 2
+                                 and all(isinstance(q, (int, float)) and not isinstance(q, bool) for q in clip)
+                                 and 0 <= clip[0] < clip[1] <= 1):
+        problems.append(f"`preprocessing.clip_quantiles` must be null or [lower, upper] with 0 <= lower < upper <= 1, "
+                        f"got {clip!r}")
+    log1p = prep.get("log1p_columns") or []
+    if not _is_list_of_str(log1p):
+        problems.append("`preprocessing.log1p_columns` must be a list of numeric feature names (use [] for none)")
+    elif _is_list_of_str(numeric) and [c for c in log1p if c not in numeric]:
+        problems.append(f"`preprocessing.log1p_columns` must be numeric features: {[c for c in log1p if c not in numeric]}")
+
+    # --- anomaly score and outliers (week 11) ---
+    anomaly, outliers = config["anomaly"], config["outliers"]
+    if anomaly.get("method") not in ANOMALY_METHODS:
+        problems.append(f"unknown `anomaly.method` '{anomaly.get('method')}'. Options: {ANOMALY_METHODS}")
+    if outliers.get("drop_method") not in ANOMALY_METHODS[1:]:
+        problems.append(f"unknown `outliers.drop_method` '{outliers.get('drop_method')}'. Options: {ANOMALY_METHODS[1:]}")
+    for section, values in (("anomaly", anomaly), ("outliers", outliers)):
+        k = values.get("n_neighbors")
+        if not (isinstance(k, int) and not isinstance(k, bool) and k >= 1):
+            problems.append(f"`{section}.n_neighbors` must be an integer >= 1, got {k!r}")
+    share = outliers.get("drop_share")
+    if not (isinstance(share, (int, float)) and not isinstance(share, bool) and 0 <= share < 0.5):
+        problems.append(f"`outliers.drop_share` must be a share between 0 (off) and 0.5, got {share!r}")
+    elif share > 0:
+        try:
+            import imblearn  # noqa: F401
+        except ImportError:
+            problems.append("`outliers.drop_share` > 0 needs imbalanced-learn: pip install imbalanced-learn")
     if imputation.get("categorical_strategy", "most_frequent") not in _CATEGORICAL_IMPUTERS:
         problems.append(f"unknown `imputation.categorical_strategy` '{imputation['categorical_strategy']}'. "
                         f"Options: {sorted(_CATEGORICAL_IMPUTERS)}")
@@ -245,7 +281,8 @@ def validate_config(config: dict, source: str = "config") -> None:
         safe_prep = {**prep, "encoder": prep["encoder"] if prep["encoder"] in _ENCODERS else "onehot",
                      "scaler": prep["scaler"] if prep["scaler"] in _SCALERS else "none"}
         try:
-            valid = set(build_pipeline(safe_prep, model, selection).get_params(deep=True))
+            valid = set(build_pipeline(safe_prep, model, selection, anomaly_config=config["anomaly"])
+                        .get_params(deep=True))
         except (TypeError, ValueError, KeyError):
             valid = None                                  # reported above (model params)
         if valid is not None:
@@ -277,6 +314,22 @@ def validate_config(config: dict, source: str = "config") -> None:
 
     if problems:
         raise ConfigError(source, problems)
+
+
+def _largest_identical_group(df: pd.DataFrame, config: dict):
+    """The largest group of identical rows as LOF sees them: the training rows after the configured
+    preprocessor (fit_transform, as in the Pipeline). None if it can't be computed."""
+    from src.preprocessing import (build_preprocessor, drop_duplicate_rows, drop_missing_target, encode_target,
+                                   split_features_target)
+    try:
+        rows = drop_missing_target(drop_duplicate_rows(df, config["diagnostics"].get("id_column")),
+                                   config["data"]["target"])
+        X, y, _ = split_features_target(rows, config["data"], config["preprocessing"]["mnar_indicator_sources"])
+        Z = build_preprocessor(config["preprocessing"]).fit_transform(X, encode_target(y)[0])
+        _, counts = np.unique(np.round(np.asarray(Z, dtype=float), 6), axis=0, return_counts=True)
+        return int(counts.max())
+    except (ValueError, TypeError, KeyError):
+        return None
 
 
 def check_dataset(df: pd.DataFrame, config: dict, source: str = "config vs data") -> list:
@@ -368,6 +421,19 @@ def check_dataset(df: pd.DataFrame, config: dict, source: str = "config vs data"
                 and not (reference and c == reference["column"])]
     if unlisted:
         warnings.append(f"columns not listed as features, nor dropped (left out of the model): {unlisted}")
+
+    # --- LOF: k must be larger than the largest group of identical rows (week 11) ---
+    lof_ks = {f"{section}.n_neighbors": config[section].get("n_neighbors", 20)
+              for section, on in (("anomaly", config["anomaly"].get("method") == "lof"),
+                                  ("outliers", (config["outliers"].get("drop_share") or 0) > 0
+                                   and config["outliers"].get("drop_method") == "lof")) if on}
+    if lof_ks and not problems:
+        largest = _largest_identical_group(df, config)
+        for name, k in lof_ks.items():
+            if largest is not None and k <= largest:
+                warnings.append(f"`{name}` = {k} is not larger than the largest group of identical rows after "
+                                f"preprocessing ({largest}): LOF scores can explode (a row whose k nearest neighbours "
+                                "are all at distance 0 has an infinite density). Use a larger k")
 
     if problems:
         raise ConfigError(source, problems)

@@ -19,7 +19,7 @@ from sklearn.random_projection import SparseRandomProjection
 from sklearn.tree import DecisionTreeClassifier
 from xgboost import XGBClassifier
 
-from src.preprocessing import build_preprocessor
+from src.preprocessing import AnomalyScore, build_preprocessor, drop_most_anomalous
 
 
 def adaboost(max_depth: int = 1, **params):
@@ -176,24 +176,46 @@ def without_cache(model):
 
 
 def build_pipeline(preprocessing_config: dict, model_config: dict, selection_config: dict = None,
-                   memory=None) -> Pipeline:
+                   memory=None, anomaly_config: dict = None, outliers_config: dict = None) -> Pipeline:
     """
-    The estimator that is cross-validated, tuned and refit: preprocessing, feature selection
-    (if `selection_config["enabled"]`) and model as one Pipeline, so every learned step is
-    re-fit on the training part of each fold. Step names address hyperparameters from outside
-    (`model__max_depth`, `select__min_votes`). `memory` (a folder) caches the fitted
-    preprocessing and selection steps: a fit on the same rows with the same settings is
-    reused instead of repeated, so tuning the model doesn't refit them in every trial.
+    The estimator that is cross-validated, tuned and refit: preprocessing, the anomaly score
+    (if `anomaly_config["method"]` is not "none"), feature selection (if
+    `selection_config["enabled"]`) and model as one Pipeline, so every learned step is re-fit
+    on the training part of each fold. Step names address hyperparameters from outside
+    (`model__max_depth`, `select__min_votes`, `anomaly__n_neighbors`). `memory` (a folder)
+    caches the fitted preprocessing, anomaly and selection steps: a fit on the same rows with
+    the same settings is reused instead of repeated, so tuning the model doesn't refit them in
+    every trial.
+
+    Week 11 challenge: with `outliers_config["drop_share"]` > 0, a "drop" step right after the anomaly
+    score removes that share of the most anomalous TRAINING rows of each fold (imbalanced-learn's
+    FunctionSampler, so the Pipeline is imbalanced-learn's: a sampler only acts during fit, never on
+    validation rows or new people).
 
     Week 10: with `imputation.n_imputations` > 1 the Pipeline is wrapped in `MultipleImputation`
     (that many copies, each on its own completed dataset; parameters get a `pipeline__` prefix).
     """
     steps = [("prep", build_preprocessor(preprocessing_config))]
+    if anomaly_config and anomaly_config.get("method", "none") != "none":
+        steps.append(("anomaly", AnomalyScore(method=anomaly_config["method"],
+                                              n_neighbors=anomaly_config.get("n_neighbors", 20),
+                                              random_state=anomaly_config.get("random_state"))))
+    pipeline_class = Pipeline
+    if outliers_config and (outliers_config.get("drop_share") or 0) > 0:
+        from imblearn import FunctionSampler                      # only needed for this option
+        from imblearn.pipeline import Pipeline as SamplerPipeline
+        steps.append(("drop", FunctionSampler(
+            func=drop_most_anomalous,
+            kw_args={"method": outliers_config.get("drop_method", "isolation_forest"),
+                     "share": outliers_config["drop_share"],
+                     "n_neighbors": outliers_config.get("n_neighbors", 20),
+                     "random_state": outliers_config.get("random_state")})))
+        pipeline_class = SamplerPipeline
     if selection_config and selection_config.get("enabled", False):
         steps.append(("select", VoteSelector(min_votes=selection_config.get("min_votes", 2),
                                              random_state=selection_config.get("random_state"))))
     steps.append(("model", build_model(model_config)))
-    pipeline = Pipeline(steps, memory=memory)
+    pipeline = pipeline_class(steps, memory=memory)
 
     imputation = preprocessing_config.get("imputation") or {}
     if (imputation.get("n_imputations") or 1) > 1:

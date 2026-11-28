@@ -21,11 +21,12 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
+from sklearn.ensemble import IsolationForest, RandomForestRegressor
 from sklearn.experimental import enable_iterative_imputer  # noqa: F401  (makes IterativeImputer importable)
 from sklearn.pipeline import Pipeline
 from sklearn.impute import IterativeImputer, KNNImputer, SimpleImputer
 from sklearn.model_selection import StratifiedKFold, train_test_split
+from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import (
     OneHotEncoder, OrdinalEncoder, TargetEncoder, StandardScaler, MinMaxScaler, RobustScaler,
 )
@@ -284,6 +285,64 @@ class KeepColumns(TransformerMixin, BaseEstimator):
         return np.asarray(list(self.names), dtype=object)
 
 
+class QuantileClipper(TransformerMixin, BaseEstimator):
+    """
+    Week 11, challenge "cap instead of score": learns the `lower` and `upper` quantiles of every
+    column on the training rows (gaps ignored) and clips every row to them, so an extreme value is
+    pulled back to the limit instead of being dropped. Gaps stay gaps. Fitted inside the Pipeline,
+    so the limits come from each fold's training rows only, and new people are clipped to them.
+    """
+
+    def __init__(self, lower: float = 0.01, upper: float = 0.99):
+        self.lower = lower
+        self.upper = upper
+
+    def fit(self, X, y=None):
+        values = np.asarray(X, dtype=float)
+        self.lower_ = np.nanquantile(values, self.lower, axis=0)
+        self.upper_ = np.nanquantile(values, self.upper, axis=0)
+        self.n_features_in_ = values.shape[1]
+        return self
+
+    def transform(self, X):
+        return np.clip(np.asarray(X, dtype=float), self.lower_, self.upper_)       # NaN stays NaN
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(input_features if input_features is not None
+                          else [f"x{i}" for i in range(self.n_features_in_)], dtype=object)
+
+
+class Log1pColumns(TransformerMixin, BaseEstimator):
+    """
+    Week 11, challenge "cap instead of score": log(1 + x) on the listed columns (e.g. the count
+    columns), so a long right tail is squeezed instead of clipped; the other columns pass unchanged.
+    Signed (sign(x) * log(1 + |x|)), so a negative value can't produce -inf. Learns nothing but
+    the column positions, so it is safe anywhere; it needs named columns (a DataFrame) when fitted.
+    """
+
+    def __init__(self, columns=()):
+        self.columns = columns
+
+    def fit(self, X, y=None):
+        names = list(getattr(X, "columns", []))
+        absent = [c for c in self.columns if c not in names]
+        if absent:
+            raise ValueError(f"log1p columns not in the data: {absent}")
+        self.positions_ = [names.index(c) for c in self.columns]
+        self.n_features_in_ = len(names)
+        return self
+
+    def transform(self, X):
+        values = np.array(X, dtype=float)
+        part = values[:, self.positions_]
+        values[:, self.positions_] = np.sign(part) * np.log1p(np.abs(part))
+        return values
+
+    def get_feature_names_out(self, input_features=None):
+        return np.asarray(input_features if input_features is not None
+                          else [f"x{i}" for i in range(self.n_features_in_)], dtype=object)
+
+
 def imputer_label(preprocessing_config: dict) -> str:
     """How the numeric gaps are filled, in a few words, for the console, the report and the
     scoreboard: e.g. "median", "knn(k=5)+categories", "iterative x5 (multiple imputation)"."""
@@ -324,11 +383,20 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
         raise ValueError(f"Unknown numeric_strategy: {numeric_strategy}. Options: {list(_NUMERIC_IMPUTERS)}")
     imputer = _NUMERIC_IMPUTERS[numeric_strategy](imputation, preprocessing_config.get("random_state"))
 
+    # Week 11 challenge (cap instead of score): log(1 + x) and / or quantile clipping before scaling.
+    reshape = []
+    if preprocessing_config.get("log1p_columns"):
+        reshape.append(("log1p", Log1pColumns(list(preprocessing_config["log1p_columns"]))))
+    if preprocessing_config.get("clip_quantiles"):
+        lower, upper = preprocessing_config["clip_quantiles"]
+        reshape.append(("clip", QuantileClipper(lower, upper)))
+    numeric_transform = Pipeline(reshape + [("scale", scaler)]) if reshape else scaler
+
     see_categories = (imputation.get("see_categories", False) and numeric_strategy in MODEL_BASED_IMPUTERS
                       and bool(categorical_features))
     if see_categories:
         context = ColumnTransformer([
-            ("numeric", scaler, numeric_features),
+            ("numeric", numeric_transform, numeric_features),
             ("categories", Pipeline([
                 ("fill", SimpleImputer(strategy="most_frequent")),
                 ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=False)),
@@ -341,7 +409,7 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
         ])
         numeric_columns = numeric_features + categorical_features
     else:
-        numeric_pipeline = Pipeline([
+        numeric_pipeline = Pipeline(reshape + [
             ("scale", scaler),
             ("impute", imputer),
         ])
@@ -366,6 +434,96 @@ def build_preprocessor(preprocessing_config: dict) -> ColumnTransformer:
         ("categorical", categorical_pipeline, categorical_features),
         ("indicators", "passthrough", indicator_cols),
     ])
+
+
+ANOMALY_METHODS = ["none", "isolation_forest", "lof"]
+
+
+class AnomalyScore(TransformerMixin, BaseEstimator):
+    """
+    Week 11. Appends one column, `anomaly_score`, to the preprocessed features: how unusual each row is
+    compared with the training rows (higher = more unusual). `method` is "isolation_forest"
+    (the score is the theory's s(x), about 0.5 for ordinary rows and close to 1 for anomalies)
+    or "lof" (the Local Outlier Factor, about 1 for ordinary rows; `n_neighbors` should be
+    larger than the largest group of identical rows). The detector is fitted on the training
+    rows only and then scores any rows, so it runs unchanged in CV and on data to predict.
+    """
+
+    def __init__(self, method: str = "isolation_forest", n_neighbors: int = 20, random_state=None):
+        self.method = method
+        self.n_neighbors = n_neighbors
+        self.random_state = random_state
+
+    def fit(self, X, y=None):
+        if self.method == "isolation_forest":
+            self.detector_ = IsolationForest(random_state=self.random_state)
+        elif self.method == "lof":
+            self.detector_ = LocalOutlierFactor(n_neighbors=self.n_neighbors, novelty=True)
+        else:
+            raise ValueError(f"Unknown anomaly method: {self.method}. Options: isolation_forest, lof")
+        self.detector_.fit(X)
+        self.n_features_in_ = np.asarray(X).shape[1]
+        return self
+
+    def fit_transform(self, X, y=None):
+        """Fits on X and scores it. LOF scores its own training rows without counting each row as its own neighbour."""
+        self.fit(X)
+        if self.method == "lof":
+            return np.column_stack([X, -self.detector_.negative_outlier_factor_])
+        return self.transform(X)
+
+    def transform(self, X):
+        return np.column_stack([X, -self.detector_.score_samples(X)])
+
+    def get_feature_names_out(self, input_features=None):
+        if input_features is None:
+            input_features = [f"x{i}" for i in range(self.n_features_in_)]
+        return np.append(np.asarray(input_features, dtype=object), "anomaly_score")
+
+
+def training_row_scores(X, method: str = "isolation_forest", n_neighbors: int = 20, random_state=None) -> np.ndarray:
+    """How unusual each row of X is compared with the others (higher = more unusual): the Isolation
+    Forest's s(x), or each row's LOF (its own neighbourhood without itself)."""
+    if method == "isolation_forest":
+        return -IsolationForest(random_state=random_state).fit(X).score_samples(X)
+    if method == "lof":
+        return -LocalOutlierFactor(n_neighbors=n_neighbors).fit(X).negative_outlier_factor_
+    raise ValueError(f"Unknown anomaly method: {method}. Options: isolation_forest, lof")
+
+
+def drop_most_anomalous(X, y, method: str = "isolation_forest", share: float = 0.05, n_neighbors: int = 20,
+                        random_state=None):
+    """
+    Week 11, challenge "drop anomalies from training only". Used by imbalanced-learn's
+    `FunctionSampler` inside the Pipeline (`build_pipeline`, `outliers.drop_share`): a sampler only acts
+    during fit, so this removes the `share` most unusual TRAINING rows of each fold and never touches
+    validation rows or new people (every person still gets a prediction).
+    """
+    scores = training_row_scores(X, method, n_neighbors, random_state)
+    keep = scores <= np.quantile(scores, 1 - share)
+    return X[keep], np.asarray(y)[keep]
+
+
+def outlier_label(config: dict) -> str:
+    """What the run does about unusual people, in a few words, for the console, the report and the
+    scoreboard: e.g. "none", "isolation_forest", "lof(k=20)", "none; drop 5% (isolation_forest)",
+    "none; clip 1-99%; log1p 4 cols"."""
+    anomaly = config.get("anomaly") or {}
+    outliers = config.get("outliers") or {}
+    prep = config.get("preprocessing") or {}
+    method = anomaly.get("method", "none")
+    parts = [f"lof(k={anomaly.get('n_neighbors', 20)})" if method == "lof" else method]
+    if (outliers.get("drop_share") or 0) > 0:
+        detector = outliers.get("drop_method", "isolation_forest")
+        if detector == "lof":
+            detector = f"lof(k={outliers.get('n_neighbors', 20)})"
+        parts.append(f"drop {outliers['drop_share']:.0%} ({detector})")
+    if prep.get("clip_quantiles"):
+        lower, upper = prep["clip_quantiles"]
+        parts.append(f"clip {lower:.0%}-{upper:.0%}")
+    if prep.get("log1p_columns"):
+        parts.append(f"log1p {len(prep['log1p_columns'])} cols")
+    return "; ".join(parts)
 
 
 def split_dev_test(X, y, extras, test_size: float, random_state: int):

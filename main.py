@@ -34,6 +34,7 @@ from src.preprocessing import (
     drop_missing_target,
     encode_target,
     imputer_label,
+    outlier_label,
     split_features_target,
     split_dev_test,
 )
@@ -158,6 +159,7 @@ def run(config_path: str = "config.yaml") -> dict:
                        if selection_enabled else "off")
     print(f"Feature selection: {selection_label}")
     print(f"Numeric imputer: {imputer_label(config['preprocessing'])}")
+    print(f"Anomaly score / outliers: {outlier_label(config)}")
 
     # Fitted prep/select steps are cached in a fresh folder for this run (deleted at the end),
     # so tuning the model doesn't refit them in every trial.
@@ -180,7 +182,10 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     """Steps 4-10 of `run`: CV, optional tuning, reports, refit, predictions, scoreboard, saving."""
     model_type = config["model"]["type"]
     cv_config = config["cv"]
-    pipeline = build_pipeline(config["preprocessing"], config["model"], selection_config, memory=cache_dir)
+    # Week 11: the anomaly score (a step after "prep") and, as a challenge, dropping the most anomalous
+    # training rows of each fold.
+    pipeline = build_pipeline(config["preprocessing"], config["model"], selection_config, memory=cache_dir,
+                              anomaly_config=config.get("anomaly"), outliers_config=config.get("outliers"))
 
 
     # The floor: a dummy classifier on the same folds (what "no model" scores). One imputation is
@@ -205,6 +210,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     report += (
         f"Feature selection: {selection_label}\n"
         f"Numeric imputer: {imputer_label(config['preprocessing'])}\n"
+        f"Anomaly score / outliers: {outlier_label(config)}\n"
         f"Hyperparameters from {config_path}: {config['model'].get('params')}\n\n"
         + cv_report(fold_scores, metrics, selection_metric, "Cross-validation (default hyperparameters)")
         + f"\n\nNo-model floor (dummy, same folds): {selection_metric} = {floor:.3f}"
@@ -350,6 +356,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
         "scaler": config["preprocessing"]["scaler"],
         "feature_selection": selection_label,
         "imputer": imputer_label(config["preprocessing"]),
+        "anomaly": outlier_label(config),
         "params": str(config["model"].get("params")),
         "tuned_params": str(study.best_params) if tuning_enabled else "",
         "metric": selection_metric,
@@ -365,7 +372,7 @@ def _cross_validate_tune_refit(config, config_path, run_id, report, cache_dir, X
     same = runs[(runs["data"] == row["data"]) & same_target & (runs["metric"] == selection_metric)]
     board = (
         same.sort_values("mean", ascending=False)
-        .reindex(columns=["run", "model", "tuned", "encoder", "scaler", "imputer", "feature_selection",
+        .reindex(columns=["run", "model", "tuned", "encoder", "scaler", "imputer", "anomaly", "feature_selection",
                           "mean", "std", "untuned", "floor"])
         .rename(columns={"mean": selection_metric})
         .to_string(index=False, float_format=lambda v: f"{v:.3f}")
