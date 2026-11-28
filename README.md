@@ -296,11 +296,81 @@ Columns listed nowhere, a missing id column and rows without a target are report
 
 **COMPAS and Adult give the same numbers as before this audit.** Both were re-run and their reports compared line by line.
 
+## Week 10 | Missing values and predicting new data
+
+**Missing values: the imputer runs.** `imputation.numeric_strategy` is now a setting (`_NUMERIC_IMPUTERS` in `src/preprocessing.py`), and the numeric columns are scaled first, then imputed. Each imputer ran through `main.py`:
+- default XGBoost, tuning off;
+- the same 5 folds, on the 5,771 development rows;
+- compared with the median by the corrected paired t-test (`python compare_runs.py <median run> <other runs>`).
+
+| Numeric imputer | ROC-AUC (mean ± std) | vs median: diff, folds won, p | Time per run |
+|---|---|---|---|
+| **median** (kept) | **0.724 ± 0.017** | -- | 1.4 s |
+| mean | 0.724 ± 0.017 | −0.000, 2/5, p = 0.74 | 1.5 s |
+| knn (k = 5) | 0.724 ± 0.015 | −0.000, 2/5, p = 0.84 | 4.2 s |
+| iterative (MICE, one completed dataset) | 0.724 ± 0.018 | −0.000, 2/5, p = 0.93 | 1.8 s |
+| random_forest (missForest) | 0.723 ± 0.016 | −0.001, 1/5, p = 0.54 | 74 s |
+
+**Which imputer I keep: the median.** No imputer beats it: every difference is at most 0.001 ROC-AUC, and the corrected test sees none of them (p > 0.5). Only 2–7% of each column is missing, and the five numeric columns say little about each other, so the model-based imputers have nothing extra to use. The median is also the fastest (missForest takes about 50 times as long), deterministic and easy to explain. Scaling before imputing didn't change it: its five fold scores are identical to the week 9 run.
+
+**Predicting new data.** After the final refit, `main.py` saves the fitted pipeline to `models/model.joblib`. Next to it, `models/model.json` holds the library versions, the class labels, the columns the model needs and the config it was trained with. `models/` is not in git. Then, with no training:
+
+```bash
+python main.py                                                   # train, evaluate, save models/model.joblib
+python predict.py data/compas_new_people.csv predictions.csv     # predict
+python predict.py data/adult_new.csv adult_predictions.csv --config config_adult.yaml    # Adult (models/adult/)
+```
+
+**What the output contains:** `predictions.csv` has one row per input row, in the input order. For `compas_new_people.csv`: 20 rows in, 20 rows out. Its columns:
+- `id`, or the row number when the file has no id column;
+- `probability`: the probability of the positive class (reoffending). With three or more classes, one `probability_<class>` column per class;
+- `prediction`: the class at a 0.5 threshold (`--threshold` changes it), in the data's own labels.
+
+How the new rows are handled:
+- They are cleaned with the training rules: `"?"` becomes a gap, an impossible value becomes a gap, spellings are unified.
+- `drop_duplicate_rows()` is skipped: the person listed twice gets two identical rows.
+- The gaps are filled with the medians learned in training.
+- The unseen charge degree `"X"` is accepted by the encoder.
+
+`predict.py` stops with a clear message, and exit code 1, when:
+- the file lacks a column the model needs (it names the column);
+- there is no saved model;
+- the model was saved with another scikit-learn / XGBoost / category_encoders version (`--allow-version-mismatch` to try anyway).
+
+**Extra challenges** (details and code in `notebooks/10.1_missing_values_challenges.ipynb`). The rows below are runs of `main.py`, compared with the median as above:
+
+| Run | ROC-AUC | vs median: diff, folds won, p | Time per run |
+|---|---|---|---|
+| knn + categories | 0.726 ± 0.017 | +0.002, 3/5, p = 0.46 | 4.6 s |
+| iterative + categories | 0.724 ± 0.016 | +0.000, 2/5, p = 0.85 | 3.3 s |
+| random_forest + categories | 0.722 ± 0.015 | −0.002, 2/5, p = 0.60 | 132 s |
+| multiple imputation, m = 5 | 0.726 ± 0.016 | +0.002, 4/5, p = 0.13 | 10.4 s |
+| multiple imputation, m = 5, + categories | 0.727 ± 0.017 | +0.003, 5/5, p = 0.063 | 22 s |
+| multiple imputation, m = 10 | 0.725 ± 0.016 | +0.001, 4/5, p = 0.32 | 19.7 s |
+
+- **B1 · Multiple imputation** (`imputation.n_imputations: m`, with `numeric_strategy: iterative`). `MultipleImputation` in `src/model.py` trains *m* pipelines. Each one fills the gaps with its own random MICE draw (`sample_posterior=True`), and their probabilities are averaged. It cross-validates, tunes (parameter names get a `pipeline__` prefix), saves and predicts like any model.
+  - **Not worth it here:** +0.002 over a single MICE imputation (p = 0.39), at about *m* times the cost. *m* = 10 is no better than *m* = 5.
+  - Some draws are impossible (negative priors): the normal draw knows nothing about counts being ≥ 0.
+  - **Bug found:** scikit-learn also draws at *predict* time, from a random generator that moves on with every call. The same person got a different probability each time the model was used, and `main.py` and the notebook disagreed on identical folds. Now each copy predicts with its imputer's best guess. `tests/test_predict.py` checks that a person's probability doesn't change between calls or with the other rows in the file.
+- **B2 · The imputer sees the categories** (`imputation.see_categories: true`). The numeric branch then becomes: numbers scaled and categories one-hot encoded → knn / iterative / random_forest → only the numeric columns go on.
+  - **The guesses** (200 hidden values per column, in each of the 5 folds): the error on `age` halves, 9.5 → 4.1–4.8 years, because `age_cat` pins the age to a band. `priors_count` barely moves (missForest 3.04 → 2.89; KNN gets worse, 3.39 → 3.78, because the one-hot columns take over its distances).
+  - **The model's score** doesn't move beyond noise (table above). Few values are missing, and XGBoost already has `age_cat`.
+- **B3 · Random-forest proximities, from scratch** (notebook only). A forest is grown on the label. Two rows' proximity is the share of trees where they share a leaf (`forest.apply`, one-hot leaves, one sparse product), and a gap gets the proximity-weighted average.
+  - **Its guesses fall between the median and missForest + categories:** `age` 6.5 vs 4.2 years, `priors_count` 2.97 vs 2.89. A forest grown to predict reoffending groups people by what matters for the label, not by what predicts a missing age.
+  - **Could it run in `predict.py`?** Only in a label-free form. The forest must be grown on the training rows' labels inside each fold, and a new person's gap must start from a label-free rough fill. The saved model would also have to store every training row's leaves and values (a few MB), and compare each new person with all of them.
+  - The theory's class-wise first fill needs the label, so on new people it needs the "one copy per class" trick. Fitting it on all rows before the split is the label trap.
+- **B4 · A safer `predict.py`:**
+  - it stops with a clear message on a missing column, a missing model or other library versions;
+  - the versions are saved in `models/model.json`;
+  - `tests/test_predict.py` checks rows out = rows in (20 → 20), the input order and ids, identical predictions from the saved model, and each error message.
+
 ## Project structure
 
 ```
 .
-├── main.py                  # entry point: python main.py [config file] (default config.yaml)
+├── main.py                  # entry point: python main.py [config file] (default config.yaml); saves the final model (week 10)
+├── predict.py               # python predict.py <new data> [output.csv]: predicts with the saved model, no training (week 10)
+├── compare_runs.py          # corrected paired t-test between runs on the scoreboard (week 10)
 ├── config.yaml               # COMPAS: all tunable settings live here
 ├── config_adult.yaml         # Adult income (week 9): the same pipeline on a new dataset
 ├── requirements.txt
@@ -311,10 +381,13 @@ Columns listed nowhere, a missing id column and rows without a target are report
 │   ├── model.py               # model construction (incl. the oblique random forest and AdaBoost builders, week 6) + build_pipeline(): preprocessing + model as one estimator (week 5)
 │   ├── evaluate.py           # stratified k-fold cross-validation, out-of-fold report + fairness check (week 4), corrected paired test to compare two models (week 6)
 │   ├── tuning.py             # hyperparameter tuning with Optuna + nested cross-validation (week 5)
-│   ├── predict.py            # predicts new, unlabelled rows with the refit pipeline (week 9)
+│   ├── predict.py            # predicts new, unlabelled rows with the refit pipeline (week 9); saves / loads the model with its library versions (week 10)
 │   └── results.py            # saves each run's report to disk
 ├── tests/
-│   └── test_datasets.py      # synthetic datasets (text labels, three classes, numeric only) and configs that must be rejected (week 9)
+│   ├── test_datasets.py      # synthetic datasets (text labels, three classes, numeric only) and configs that must be rejected (week 9)
+│   └── test_predict.py       # saving the model and predict.py: rows out = rows in, clear errors (week 10)
+├── notebooks/                # the class notebooks (with course_helpers.py, data/, images/) and my challenge notebooks (10.1_...)
+├── models/                   # created by main.py: model.joblib + model.json (not tracked in git); models/adult/ for Adult
 ├── results/                  # created automatically -- one file per run (not tracked in git); results/adult/ for Adult
 ├── predictions/
 │   └── adult_new_predictions.csv   # id, probability, prediction for the 2,000 rows of adult_new.csv (week 9)
@@ -323,6 +396,7 @@ Columns listed nowhere, a missing id column and rows without a target are report
     ├── README.md              # problem description + full data dictionary
     ├── adult_train.csv        # Adult income: 6,000 labelled people (week 9)
     ├── adult_new.csv          # Adult income: 2,000 new people, no target
+    ├── compas_new_people.csv  # 20 new COMPAS people, no target, not clean (week 10: python predict.py)
     └── ADULT_README.md        # Adult column descriptions
 ```
 
@@ -340,6 +414,7 @@ This table is updated after each practical class, so you can always see what cha
 | 7 | Boosting + evaluating with probabilities: several metrics, one selection metric, a scoreboard | New models in `_MODELS`: `gradient_boosting` (now the default), `hist_gradient_boosting` and `naive_bayes`, with search spaces in `config.yaml`; every run reports **eight metrics** (`cv.metrics`, built by `build_scorers()`), while tuning maximises one **selection metric** (`cv.selection_metric: "roc_auc"`, replacing `cv.scoring`) -- see "Selection metric" below; CV and nested CV keep **out-of-fold probabilities**, so the threshold is an explicit choice, and the report gains a confusion matrix; nested CV uses the same outer folds as the default CV; a **scoreboard** (`results/runs.csv`, written by `save_scores()`) logs each run's per-fold scores, untuned score and no-model floor, so runs can be compared with `corrected_paired_test()` -- see "Scoreboard" below; the locked test set is scored only when `test_set.evaluate: true`; no new packages |
 | 8 | XGBoost + feature selection | New model `xgboost` in `_MODELS` (now the default), with a search space that includes its in-split brakes (`gamma`, `reg_alpha`, `reg_lambda`, `min_child_weight`); new `VoteSelector` (random forest, gradient boosting and L1 logistic regression vote; keeps features with ≥ `min_votes`) added by `build_pipeline()` as a `"select"` step, so selection is re-fit in every fold; `memory=` caches fitted steps in a temporary folder per run; `config.yaml` gains `feature_selection` (with `select__min_votes` tuned in nested CV); `main.py` reports the kept features and logs the setting on the scoreboard; result: selection keeps only `age` and `priors_count` with no significant loss (ROC-AUC 0.725 vs 0.728, p ≈ 0.55), so it stays on; `xgboost>=2.0` in `requirements.txt` -- see "Feature selection" below |
 | 9 | Beyond COMPAS -- option A: a new dataset (Adult income) | `main.py` takes the config file as an argument (`python main.py config_adult.yaml`; default `config.yaml`); new `config_adult.yaml` with its own output folder; placeholder tokens now become `NaN` in **every** text column (`_placeholders_to_nan()`), not only in `canonical_categories`; the fairness report's comparison with COMPAS's `score_text` moved to the config (`data.reference_score`); `check_feature_columns()` catches listed features that aren't in the data and reports unlisted columns; then every module audited for dataset-specific assumptions: new `src/config.py` checks a config on its own and against the data before anything is fitted; any labels (`encode_target()`) and two or more classes (probabilities per class, class-named reports, multiclass fairness, one-vs-rest L1 in `VoteSelector`); optional sensitive attribute; more file formats and reader options; `tests/test_datasets.py`; new `src/predict.py` and a `predict` config section predict new rows after the final refit (`predictions/adult_new_predictions.csv`); the COMPAS run gives exactly the same numbers -- see "Beyond COMPAS" above |
+| 10 | Missing values in practice + saving the model and predicting new data | The numeric imputer is a setting: `_NUMERIC_IMPUTERS` in `src/preprocessing.py` (median, mean, knn, iterative = MICE, random_forest = missForest; `imputation.numeric_strategy`, `n_neighbors`, `max_iter`, `n_estimators`), and `build_preprocessor()` now **scales the numeric columns first, then imputes**. Compared by the corrected paired test, no imputer beats the median (all p > 0.5), so the **median is kept**. `main.py` **saves the final pipeline** to `output.model_path` (`models/model.joblib`, not in git) with `models/model.json` (library versions, classes, needed columns, training config); the new **`predict.py`** predicts a file from the terminal, one row per input row, and stops with a clear message on a missing column, a missing model or other library versions. The imputer is printed, written in the report header and recorded on the scoreboard. New `compare_runs.py` (corrected test between scoreboard runs) and `tests/test_predict.py`. Challenges: `imputation.see_categories` (the model-based imputers also see the one-hot categories: the error on `age` halves, the score doesn't move) and `imputation.n_imputations` (`MultipleImputation`: *m* pipelines on *m* random MICE draws, averaged; +0.002, not significant, *m* times the cost), both off; random-forest proximity imputation from scratch in `notebooks/10.1_missing_values_challenges.ipynb` |
 
 
 ## Preprocessing decisions
@@ -473,9 +548,22 @@ To run another problem, pass its config file (week 9; see "Beyond COMPAS" above)
 python main.py config_adult.yaml
 ```
 
-To check that the pipeline still handles other kinds of datasets and rejects bad configs (a few seconds):
+To check that the pipeline still handles other kinds of datasets and rejects bad configs, and that saving the model and `predict.py` work (a few seconds each):
 ```bash
 python tests/test_datasets.py
+```
+```bash
+python tests/test_predict.py
+```
+
+To predict new people with the model the last run saved (week 10), without training:
+```bash
+python predict.py data/compas_new_people.csv predictions.csv
+```
+
+To compare two runs on the scoreboard with the corrected paired t-test (the run ids are in the first column of the scoreboard):
+```bash
+python compare_runs.py <reference run> <other run> [<other run> ...]
 ```
 
 This loads `config.yaml`, diagnoses and cleans the data (week 3), locks the final test set away, cross-validates preprocessing + model on the development set (week 4), tunes the model's hyperparameters if `tuning.enabled` is on (week 5 -- see "Hyperparameter tuning" above; minutes, not seconds, for the ensembles of week 6), and prints:
