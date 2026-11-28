@@ -374,6 +374,78 @@ How the new rows are handled:
   - **Isolation Forest:** its most unusual people combine many juvenile charges with many priors. Priors are the strongest predictor of reoffending, so I expect its top 5% to reoffend clearly more often than everyone else (around 60% vs 45%).
   - **LOF:** its most unusual people sit next to tight groups of near-identical people (young, 0–1 prior), not at the extremes. I expect its top 5% to reoffend at about the average rate.
 
+**Required steps (in the pipeline):**
+- `AnomalyScore` (`src/preprocessing.py`), the course's class: it fits Isolation Forest or LOF (`novelty=True`) on the training rows and appends `anomaly_score` as one more column.
+- `build_pipeline(..., anomaly_config=None)` (`src/model.py`) places it right after `"prep"`, before feature selection.
+- The `anomaly` section of `config.yaml` (`method: "none"` by default), passed from `main.py`.
+- The method is printed, written in the report header and recorded on the scoreboard (`anomaly` column).
+- `check_dataset()` now warns when LOF's `n_neighbors` is not larger than the largest group of identical rows **after preprocessing**: 16 with target encoding, so k = 20 is safe; but 71 with one-hot encoding, where k = 20 would blow up.
+- `predict.py` needs no change (the saved Pipeline contains the fitted detector): it still returns 20 rows for `data/compas_new_people.csv` with each method.
+
+**The check: do the most unusual people reoffend?** Top 5% by score on the development rows (`notebooks/12.1_outliers_challenges.ipynb`):
+
+| Detector | Top 5%: reoffend | The other 95% | Who they are |
+|---|---|---|---|
+| Isolation Forest | 58% | 44% | long records: median 6 priors (rest: 1) |
+| LOF (k = 20) | 52% | 45% | young: median age 24 (rest: 32) |
+
+Only the last decile stands out. In deciles 1–9 the reoffending rate stays around 40–48%, with no trend.
+
+**The three runs** (`main.py`, default hyperparameters, tuning off, same 5 folds; corrected paired test against `none`):
+
+| `anomaly.method` | XGBoost ROC-AUC | vs none: diff, folds won, p | Logistic regression ROC-AUC | vs none |
+|---|---|---|---|---|
+| `none` | **0.724 ± 0.017** | -- | 0.718 ± 0.014 | -- |
+| `isolation_forest` | 0.720 ± 0.015 | −0.004, 1/5, p = 0.29 | 0.719 ± 0.014 | +0.000, 5/5, p = 0.31 |
+| `lof` (k = 20) | 0.717 ± 0.017 | −0.007, 0/5, **p = 0.004** | 0.718 ± 0.014 | −0.000, 2/5, p = 0.61 |
+
+**Was my guess right?**
+- **The score: yes.** It doesn't help, and with LOF it even hurts XGBoost: worse on all 5 folds (p = 0.004).
+- **Isolation Forest's outliers: right.** They reoffend more (58% vs 44%; I guessed about 60% vs 45%).
+- **LOF's outliers: half right.** I expected them at the average rate. They reoffend more (52%) because they are young, not because they are unusual.
+
+**Why the score doesn't help:**
+1. **No new information.** The score is computed from the same 10 columns the model gets. "Unusual" here is a blurred copy of `priors_count` and `age`, which XGBoost already splits on and combines.
+2. **One more noisy column to fit.** XGBoost splits on it where it helps the training rows, and those splits don't carry over to new rows.
+3. **Training rows and new rows get different scores.** The target encoder cross-fits on training rows: each row is encoded with the category means of the other internal folds, while new rows get the full means. LOF reacts to tiny distances inside groups of identical people, so training rows look more unusual than validation rows with the same values (99th percentile 3.3 vs 2.9 in fold 1). With one-hot encoding the two almost match, and the score still doesn't help (Isolation Forest −0.003, LOF −0.005): reasons 1 and 2 are enough.
+
+So `config.yaml` keeps `anomaly.method: "none"`.
+
+**Other challenges** (all off in `config.yaml`; runs of `main.py` as above, details in `notebooks/12.1_outliers_challenges.ipynb`):
+
+| Run | XGBoost: ROC-AUC, vs none (diff, wins, p) | Logistic regression: ROC-AUC, vs none |
+|---|---|---|
+| drop 5% of training rows (Isolation Forest) | 0.722, −0.002, 2/5, p = 0.55 | 0.719, +0.000, 3/5, p = 0.88 |
+| drop 5% of training rows (LOF) | 0.722, −0.002, 0/5, p = 0.30 | |
+| drop 10% of training rows (Isolation Forest) | 0.718, −0.006, 0/5, **p = 0.037** | |
+| clip numeric columns to the 1st / 99th training percentile | 0.721, −0.003, 1/5, p = 0.21 | 0.719, +0.000, 4/5, p = 0.42 |
+| log(1 + x) on the four count columns | 0.724, **±0.000 on every fold** | **0.722, +0.004, 4/5, p = 0.18** |
+| clip + log(1 + x) | | 0.722, +0.004, 4/5, p = 0.23 |
+
+- **Drop anomalies from training only** (`outliers.drop_share`, `outliers.drop_method`).
+  - How: an imbalanced-learn `FunctionSampler` step right after `"prep"` calls `drop_most_anomalous()`. A sampler only acts during `fit`, so validation rows and new people are never dropped; the Pipeline becomes imbalanced-learn's own.
+  - **It doesn't help, and dropping 10% hurts.** The dropped training rows are not errors (invalid values already became gaps). Isolation Forest drops people with long records (median 6 priors), LOF mostly young people, and both groups reoffend more often than the rest (60% and 57% vs 44%). Removing them teaches the model less about exactly the high-risk people it still has to score.
+- **Cap instead of score** (`preprocessing.clip_quantiles` → `QuantileClipper`, `preprocessing.log1p_columns` → `Log1pColumns`). Both run in the numeric branch before scaling, learned on each fold's training rows.
+  - **XGBoost:** log(1 + x) changes nothing, to the last decimal: trees only use the order of the values, and log keeps it. Clipping turns the top 1% into ties and costs a little.
+  - **Logistic regression:** log(1 + x) helps (+0.004, not significant on 5 folds). A linear model gives 38 priors 38 times the effect of 1; on the log scale it matches the data better, and logistic regression becomes level with XGBoost (0.722 vs 0.724, p = 0.68).
+- **Tune *k*** (`anomaly.search_space`: `anomaly__n_neighbors` from 20, above the largest group of identical rows, to 100, tuned with the model when `anomaly.method` is `lof`). Nested CV with 30 trials, the same outer folds:
+
+  | Nested CV, tuned XGBoost (30 trials) | ROC-AUC | vs `none`: diff, folds won, p |
+  |---|---|---|
+  | `none` | 0.728 ± 0.015 | -- |
+  | `isolation_forest` | 0.726 ± 0.017 | −0.002, 1/5, p = 0.43 |
+  | `lof`, k = 20 fixed | 0.726 ± 0.014 | −0.002, 2/5, p = 0.29 |
+  | `lof`, k tuned (20–100) | 0.726 ± 0.014 | −0.002, 2/5, p = 0.44 |
+
+  - **Nested CV doesn't move:** tuned k vs fixed k = 20 differ by 0.000 (2/5 folds, p = 0.98).
+  - **The chosen k jumps around:** 67, 34, 43, 51 and 41 in the five outer folds, 52 for the final model. When the
+    best value changes this much from fold to fold, the score barely depends on k: there is nothing to tune.
+  - **Tuning shrinks the damage, not the verdict.** With default settings LOF cost XGBoost 0.007 (p ≈ 0.004); tuned
+    XGBoost chooses strong brakes (`gamma` ≈ 4, column subsampling), which limit how much it can fit the noisy column. The cost
+    falls to 0.002, which is not significant, but there is still no gain.
+
+**Final config:** `anomaly.method: "none"`. Every outlier option is off (`outliers.drop_share: 0`, `clip_quantiles: null`, `log1p_columns: []`), so COMPAS gives exactly the same numbers as in week 10. The options stay in the pipeline, one config line away. `log1p_columns` is the one worth turning on for a linear model.
+
 ## Project structure
 
 ```
@@ -387,7 +459,7 @@ How the new rows are handled:
 ├── src/
 │   ├── config.py             # loads a config and checks it, on its own and against the data, before anything is fitted (week 9)
 │   ├── data.py               # loading (csv, tsv, txt, parquet, excel, json; reader options from the config)
-│   ├── preprocessing.py      # row-preserving cleaning (incl. domain-rule checks), training-only de-duplication, deployable preprocessing pipeline, and the split that locks the final test set away (week 4)
+│   ├── preprocessing.py      # row-preserving cleaning (incl. domain-rule checks), training-only de-duplication, deployable preprocessing pipeline, and the split that locks the final test set away (week 4); numeric imputers (week 10); AnomalyScore, quantile clipping, log1p and the fit-only drop of anomalies (week 11)
 │   ├── model.py               # model construction (incl. the oblique random forest and AdaBoost builders, week 6) + build_pipeline(): preprocessing + model as one estimator (week 5)
 │   ├── evaluate.py           # stratified k-fold cross-validation, out-of-fold report + fairness check (week 4), corrected paired test to compare two models (week 6)
 │   ├── tuning.py             # hyperparameter tuning with Optuna + nested cross-validation (week 5)
@@ -396,7 +468,7 @@ How the new rows are handled:
 ├── tests/
 │   ├── test_datasets.py      # synthetic datasets (text labels, three classes, numeric only) and configs that must be rejected (week 9)
 │   └── test_predict.py       # saving the model and predict.py: rows out = rows in, clear errors (week 10)
-├── notebooks/                # the class notebooks (with course_helpers.py, data/, images/) and my challenge notebooks (10.1_...)
+├── notebooks/                # the class notebooks (with course_helpers.py, data/, images/) and my challenge notebooks (10.1_..., 12.1_...)
 ├── models/                   # created by main.py: model.joblib + model.json (not tracked in git); models/adult/ for Adult
 ├── results/                  # created automatically -- one file per run (not tracked in git); results/adult/ for Adult
 ├── predictions/
@@ -425,6 +497,7 @@ This table is updated after each practical class, so you can always see what cha
 | 8 | XGBoost + feature selection | New model `xgboost` in `_MODELS` (now the default), with a search space that includes its in-split brakes (`gamma`, `reg_alpha`, `reg_lambda`, `min_child_weight`); new `VoteSelector` (random forest, gradient boosting and L1 logistic regression vote; keeps features with ≥ `min_votes`) added by `build_pipeline()` as a `"select"` step, so selection is re-fit in every fold; `memory=` caches fitted steps in a temporary folder per run; `config.yaml` gains `feature_selection` (with `select__min_votes` tuned in nested CV); `main.py` reports the kept features and logs the setting on the scoreboard; result: selection keeps only `age` and `priors_count` with no significant loss (ROC-AUC 0.725 vs 0.728, p ≈ 0.55), so it stays on; `xgboost>=2.0` in `requirements.txt` -- see "Feature selection" below |
 | 9 | Beyond COMPAS -- option A: a new dataset (Adult income) | `main.py` takes the config file as an argument (`python main.py config_adult.yaml`; default `config.yaml`); new `config_adult.yaml` with its own output folder; placeholder tokens now become `NaN` in **every** text column (`_placeholders_to_nan()`), not only in `canonical_categories`; the fairness report's comparison with COMPAS's `score_text` moved to the config (`data.reference_score`); `check_feature_columns()` catches listed features that aren't in the data and reports unlisted columns; then every module audited for dataset-specific assumptions: new `src/config.py` checks a config on its own and against the data before anything is fitted; any labels (`encode_target()`) and two or more classes (probabilities per class, class-named reports, multiclass fairness, one-vs-rest L1 in `VoteSelector`); optional sensitive attribute; more file formats and reader options; `tests/test_datasets.py`; new `src/predict.py` and a `predict` config section predict new rows after the final refit (`predictions/adult_new_predictions.csv`); the COMPAS run gives exactly the same numbers -- see "Beyond COMPAS" above |
 | 10 | Missing values in practice + saving the model and predicting new data | The numeric imputer is a setting: `_NUMERIC_IMPUTERS` in `src/preprocessing.py` (median, mean, knn, iterative = MICE, random_forest = missForest; `imputation.numeric_strategy`, `n_neighbors`, `max_iter`, `n_estimators`), and `build_preprocessor()` now **scales the numeric columns first, then imputes**. Compared by the corrected paired test, no imputer beats the median (all p > 0.5), so the **median is kept**. `main.py` **saves the final pipeline** to `output.model_path` (`models/model.joblib`, not in git) with `models/model.json` (library versions, classes, needed columns, training config); the new **`predict.py`** predicts a file from the terminal, one row per input row, and stops with a clear message on a missing column, a missing model or other library versions. The imputer is printed, written in the report header and recorded on the scoreboard. New `compare_runs.py` (corrected test between scoreboard runs) and `tests/test_predict.py`. Challenges: `imputation.see_categories` (the model-based imputers also see the one-hot categories: the error on `age` halves, the score doesn't move) and `imputation.n_imputations` (`MultipleImputation`: *m* pipelines on *m* random MICE draws, averaged; +0.002, not significant, *m* times the cost), both off; random-forest proximity imputation from scratch in `notebooks/10.1_missing_values_challenges.ipynb` |
+| 11 | Outliers: Isolation Forest and LOF, and what to do with an anomaly | New `AnomalyScore` step in `src/preprocessing.py` (Isolation Forest or LOF with `novelty=True`, fitted on each fold's training rows, appends `anomaly_score`), placed by `build_pipeline(..., anomaly_config)` right after `"prep"`; `anomaly` section in `config.yaml` (`method: "none"` by default); the method is printed, written in the report header and recorded on the scoreboard; `check_dataset()` warns when LOF's `n_neighbors` is not larger than the largest group of identical rows after preprocessing; `predict.py` unchanged (still 20 rows). On COMPAS the score doesn't help (Isolation Forest −0.004, n.s.) and LOF hurts XGBoost (−0.007, 0/5 folds, p = 0.004), so it stays off. Challenges, all off: `outliers.drop_share` (imbalanced-learn `FunctionSampler`, drops the most anomalous training rows of each fold; −0.006 at 10%), `preprocessing.clip_quantiles` (`QuantileClipper`) and `preprocessing.log1p_columns` (no effect on XGBoost, +0.004 for logistic regression), `anomaly.search_space` to tune LOF's k (nested CV unchanged); `notebooks/12.1_outliers_challenges.ipynb`; `imbalanced-learn` added to `requirements.txt` |
 
 
 ## Preprocessing decisions
