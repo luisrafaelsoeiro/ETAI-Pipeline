@@ -364,6 +364,16 @@ How the new rows are handled:
   - the versions are saved in `models/model.json`;
   - `tests/test_predict.py` checks rows out = rows in (20 → 20), the input order and ids, identical predictions from the saved model, and each error message.
 
+## Week 11 | Outliers: an anomaly score in the pipeline
+
+**My guess, written before running anything** (committed on its own, before the code and the runs):
+- **Will the anomaly score improve the model?** No, or not by more than noise (≤ 0.002 ROC-AUC).
+  - The score is computed from the same 10 preprocessed columns XGBoost already gets: it adds no new information about a person, only a summary of how unusual the combination is.
+  - Trees with depth 4 can already find those combinations: many priors, many juvenile records, young age.
+- **Are the people who reoffend the outliers?** Partly, and it depends on the detector.
+  - **Isolation Forest:** its most unusual people combine many juvenile charges with many priors. Priors are the strongest predictor of reoffending, so I expect its top 5% to reoffend clearly more often than everyone else (around 60% vs 45%).
+  - **LOF:** its most unusual people sit next to tight groups of near-identical people (young, 0–1 prior), not at the extremes. I expect its top 5% to reoffend at about the average rate.
+
 ## Project structure
 
 ```
