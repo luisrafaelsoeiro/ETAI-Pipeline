@@ -513,6 +513,9 @@ def outlier_label(config: dict) -> str:
     prep = config.get("preprocessing") or {}
     method = anomaly.get("method", "none")
     parts = [f"lof(k={anomaly.get('n_neighbors', 20)})" if method == "lof" else method]
+    k_space = (anomaly.get("search_space") or {}).get("anomaly__n_neighbors")
+    if method == "lof" and (config.get("tuning") or {}).get("enabled") and isinstance(k_space, dict):
+        parts = [f"lof(k tuned {k_space.get('low')}-{k_space.get('high')})"]
     if (outliers.get("drop_share") or 0) > 0:
         detector = outliers.get("drop_method", "isolation_forest")
         if detector == "lof":
